@@ -32,7 +32,10 @@ object Config {
         // Contacto("Hijo Pedro", "3109876543"),
     )
 
-    /** Apps que se muestran (solo salen las que estén instaladas en el celular). */
+    /**
+     * Apps que se muestran la primera vez (solo salen las que estén instaladas).
+     * Después se pueden cambiar desde el celular: mantén presionado el recuadro de la hora.
+     */
     val APPS: List<AppConfig> = listOf(
         AppConfig(
             "Teléfono",

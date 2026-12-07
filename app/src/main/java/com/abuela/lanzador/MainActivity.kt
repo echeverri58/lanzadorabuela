@@ -1,6 +1,7 @@
 package com.abuela.lanzador
 
 import android.Manifest
+import android.app.role.RoleManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -10,7 +11,9 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.telecom.TelecomManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -19,9 +22,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -124,6 +129,8 @@ private sealed interface Tile {
     data object TodasLasApps : Tile
 }
 
+private enum class Pantalla { Inicio, Todas, Ajustes }
+
 private data class BateriaInfo(val porcentaje: Int, val cargando: Boolean, val llena: Boolean)
 
 private class AppInstalada(val etiqueta: String, val paquete: String, val actividad: String)
@@ -141,17 +148,57 @@ private class ControlLinterna(val gestor: CameraManager, val id: String?) {
     }
 }
 
+// ---------------------------------------------------------------- Preferencias (apps elegidas)
+
+private object Preferencias {
+    private const val ARCHIVO = "lanzador"
+    private const val CLAVE_APPS = "apps"
+
+    /** null = nunca se configuró, se usan las apps por defecto de Config.kt */
+    fun leer(context: Context): List<String>? {
+        val texto = context.getSharedPreferences(ARCHIVO, Context.MODE_PRIVATE)
+            .getString(CLAVE_APPS, null) ?: return null
+        return if (texto.isEmpty()) emptyList() else texto.split("\n")
+    }
+
+    fun guardar(context: Context, apps: List<String>?) {
+        val editor = context.getSharedPreferences(ARCHIVO, Context.MODE_PRIVATE).edit()
+        if (apps == null) {
+            editor.remove(CLAVE_APPS)
+        } else {
+            editor.putString(CLAVE_APPS, apps.joinToString("\n"))
+        }
+        editor.apply()
+    }
+}
+
 // ---------------------------------------------------------------- Pantalla raíz
 
 @Composable
 private fun LanzadorApp() {
-    var verTodas by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var pantalla by remember {
+        mutableStateOf(if (esInicioPredeterminado(context)) Pantalla.Inicio else Pantalla.Ajustes)
+    }
+    var seleccion by remember { mutableStateOf(Preferencias.leer(context)) }
+
     MaterialTheme {
         Box(modifier = Modifier.fillMaxSize().background(Paleta.fondo)) {
-            if (verTodas) {
-                TodasLasApps(onVolver = { verTodas = false })
-            } else {
-                Inicio(onVerTodas = { verTodas = true })
+            when (pantalla) {
+                Pantalla.Inicio -> Inicio(
+                    seleccion = seleccion,
+                    onVerTodas = { pantalla = Pantalla.Todas },
+                    onAjustes = { pantalla = Pantalla.Ajustes },
+                )
+                Pantalla.Todas -> TodasLasApps(onVolver = { pantalla = Pantalla.Inicio })
+                Pantalla.Ajustes -> Ajustes(
+                    seleccion = seleccion,
+                    onCambiar = { nueva ->
+                        Preferencias.guardar(context, nueva)
+                        seleccion = nueva
+                    },
+                    onListo = { pantalla = Pantalla.Inicio },
+                )
             }
         }
     }
@@ -160,7 +207,11 @@ private fun LanzadorApp() {
 // ---------------------------------------------------------------- Inicio
 
 @Composable
-private fun Inicio(onVerTodas: () -> Unit) {
+private fun Inicio(
+    seleccion: List<String>?,
+    onVerTodas: () -> Unit,
+    onAjustes: () -> Unit,
+) {
     val context = LocalContext.current
     val pm = context.packageManager
 
@@ -178,26 +229,21 @@ private fun Inicio(onVerTodas: () -> Unit) {
         if (numero != null) llamar(context, numero, concedido)
     }
 
-    val marcador = remember {
-        try {
-            (context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager)?.defaultDialerPackage
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    val tiles = remember {
+    val tiles = remember(seleccion) {
         val lista = mutableListOf<Tile>()
         Config.CONTACTOS.forEach { lista.add(Tile.Llamar("Llamar a ${it.nombre}", it.numero)) }
-        Config.APPS.forEach { cfg ->
-            val candidatos = if (cfg.esTelefono && marcador != null) {
-                listOf(marcador) + cfg.paquetes
-            } else {
-                cfg.paquetes
+        val apps: List<Tile.App> = if (seleccion == null) {
+            appsPorDefecto(context)
+        } else {
+            seleccion.mapNotNull { paquete ->
+                if (pm.getLaunchIntentForPackage(paquete) != null) {
+                    Tile.App(etiquetaDe(pm, paquete), paquete, "📱")
+                } else {
+                    null
+                }
             }
-            val paquete = candidatos.firstOrNull { pm.getLaunchIntentForPackage(it) != null }
-            if (paquete != null) lista.add(Tile.App(cfg.nombre, paquete, cfg.emoji))
         }
+        lista.addAll(apps)
         if (linterna.id != null) lista.add(Tile.Linterna)
         lista.add(Tile.TodasLasApps)
         lista
@@ -206,7 +252,7 @@ private fun Inicio(onVerTodas: () -> Unit) {
     Column(
         modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp),
     ) {
-        Encabezado()
+        Encabezado(onMantener = onAjustes)
         Spacer(modifier = Modifier.height(14.dp))
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
@@ -259,8 +305,9 @@ private fun Inicio(onVerTodas: () -> Unit) {
 
 // ---------------------------------------------------------------- Encabezado (hora, fecha, batería)
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Encabezado() {
+private fun Encabezado(onMantener: () -> Unit) {
     val ahora = rememberAhora()
     val bateria = rememberBateria()
     val es = remember { Locale.forLanguageTag("es-CO") }
@@ -300,6 +347,7 @@ private fun Encabezado() {
             .fillMaxWidth()
             .clip(RoundedCornerShape(28.dp))
             .background(Paleta.tarjeta)
+            .combinedClickable(onClick = {}, onLongClick = onMantener)
             .padding(20.dp),
     ) {
         Row(verticalAlignment = Alignment.Bottom) {
@@ -471,6 +519,30 @@ private fun TarjetaGrande(
 }
 
 @Composable
+private fun BotonGrande(texto: String, color: Color, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(72.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(color)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            texto,
+            color = Color(0xFFFFFFFF),
+            fontSize = 22.sp,
+            lineHeight = 26.sp,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+        )
+    }
+}
+
+@Composable
 private fun IconoApp(paquete: String, emoji: String, tam: Dp) {
     val context = LocalContext.current
     val bitmap = remember(paquete) {
@@ -494,38 +566,10 @@ private fun TodasLasApps(onVolver: () -> Unit) {
     val context = LocalContext.current
     BackHandler(onBack = onVolver)
 
-    val apps = remember {
-        val pm = context.packageManager
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        pm.queryIntentActivities(intent, 0)
-            .filter { it.activityInfo.packageName != context.packageName }
-            .map {
-                AppInstalada(
-                    etiqueta = it.loadLabel(pm).toString(),
-                    paquete = it.activityInfo.packageName,
-                    actividad = it.activityInfo.name,
-                )
-            }
-            .sortedBy { it.etiqueta.lowercase() }
-    }
+    val apps = remember { listarApps(context) }
 
     Column(modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(72.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .background(Paleta.botones[0])
-                .clickable(onClick = onVolver),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                "←  Volver al inicio",
-                color = Color(0xFFFFFFFF),
-                fontSize = 26.sp,
-                fontWeight = FontWeight.Bold,
-            )
-        }
+        BotonGrande("←  Volver al inicio", Paleta.botones[0], onVolver)
         Spacer(modifier = Modifier.height(14.dp))
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -553,6 +597,209 @@ private fun TodasLasApps(onVolver: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------- Ajustes (para el familiar)
+
+@Composable
+private fun Ajustes(
+    seleccion: List<String>?,
+    onCambiar: (List<String>?) -> Unit,
+    onListo: () -> Unit,
+) {
+    val context = LocalContext.current
+    BackHandler(onBack = onListo)
+
+    var revision by remember { mutableStateOf(0) }
+    val esInicio = remember(revision) { esInicioPredeterminado(context) }
+    val pedirInicio = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { revision = revision + 1 }
+
+    val porDefecto = remember { appsPorDefecto(context).map { it.paquete } }
+    val actuales = seleccion ?: porDefecto
+    val todas = remember { listarApps(context).distinctBy { it.paquete } }
+
+    Column(modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
+        BotonGrande("✔  Listo, volver al inicio", Paleta.llamada, onListo)
+        Spacer(modifier = Modifier.height(14.dp))
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Paleta.tarjeta)
+                        .padding(16.dp),
+                ) {
+                    Text(
+                        "Pantalla de inicio",
+                        color = Paleta.texto,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    if (esInicio) {
+                        Text(
+                            "✔ Inicio Fácil ya es la pantalla de inicio. Aparecerá al encender el celular.",
+                            color = Paleta.verde,
+                            fontSize = 20.sp,
+                        )
+                    } else {
+                        Text(
+                            "Todavía no es la pantalla de inicio. Pulse el botón y acepte.",
+                            color = Paleta.rojo,
+                            fontSize = 20.sp,
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        BotonGrande("Usar como pantalla de inicio", Paleta.botones[0]) {
+                            try {
+                                pedirInicio.launch(intentPedirInicio(context))
+                            } catch (e: Exception) {
+                                // Si no se puede, queda el aviso en pantalla
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    BotonGrande("Quitar el bloqueo de pantalla", Paleta.todas) {
+                        abrirAjustesSeguridad(context)
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        "Ahí entre a Bloqueo de pantalla y elija Ninguno.",
+                        color = Paleta.textoSuave,
+                        fontSize = 18.sp,
+                    )
+                }
+            }
+            item {
+                Text(
+                    "Toque las apps que quiere ver en el inicio. Salen en el orden en que las marque. " +
+                        "Para volver a esta pantalla, mantenga presionado el recuadro de la hora.",
+                    color = Paleta.textoSuave,
+                    fontSize = 18.sp,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+            }
+            if (seleccion != null) {
+                item {
+                    BotonGrande("Volver a las apps por defecto", Paleta.todas) { onCambiar(null) }
+                }
+            }
+            items(todas, key = { it.paquete }) { app ->
+                val posicion = actuales.indexOf(app.paquete)
+                val marcada = posicion >= 0
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(if (marcada) Color(0xFF1B5E20) else Paleta.tarjeta)
+                        .clickable {
+                            onCambiar(if (marcada) actuales - app.paquete else actuales + app.paquete)
+                        }
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(if (marcada) "✅" else "⬜", fontSize = 30.sp)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    IconoApp(app.paquete, "📱", 52.dp)
+                    Spacer(modifier = Modifier.width(14.dp))
+                    Text(
+                        app.etiqueta,
+                        color = if (marcada) Color(0xFFFFFFFF) else Paleta.texto,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (marcada) {
+                        Text(
+                            "${posicion + 1}",
+                            color = Color(0xFFFFFFFF),
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Apoyo
+
+private fun listarApps(context: Context): List<AppInstalada> {
+    val pm = context.packageManager
+    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    return pm.queryIntentActivities(intent, 0)
+        .filter { it.activityInfo.packageName != context.packageName }
+        .map {
+            AppInstalada(
+                etiqueta = it.loadLabel(pm).toString(),
+                paquete = it.activityInfo.packageName,
+                actividad = it.activityInfo.name,
+            )
+        }
+        .sortedBy { it.etiqueta.lowercase() }
+}
+
+private fun etiquetaDe(pm: PackageManager, paquete: String): String {
+    return try {
+        pm.getApplicationLabel(pm.getApplicationInfo(paquete, 0)).toString()
+    } catch (e: Exception) {
+        paquete
+    }
+}
+
+private fun appsPorDefecto(context: Context): List<Tile.App> {
+    val pm = context.packageManager
+    val marcador = try {
+        (context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager)?.defaultDialerPackage
+    } catch (e: Exception) {
+        null
+    }
+    val lista = mutableListOf<Tile.App>()
+    Config.APPS.forEach { cfg ->
+        val candidatos = if (cfg.esTelefono && marcador != null) {
+            listOf(marcador) + cfg.paquetes
+        } else {
+            cfg.paquetes
+        }
+        val paquete = candidatos.firstOrNull { pm.getLaunchIntentForPackage(it) != null }
+        if (paquete != null) lista.add(Tile.App(cfg.nombre, paquete, cfg.emoji))
+    }
+    return lista
+}
+
+private fun esInicioPredeterminado(context: Context): Boolean {
+    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+    val info = context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+    return info?.activityInfo?.packageName == context.packageName
+}
+
+private fun intentPedirInicio(context: Context): Intent {
+    if (Build.VERSION.SDK_INT >= 29) {
+        val roles = context.getSystemService(RoleManager::class.java)
+        if (roles != null &&
+            roles.isRoleAvailable(RoleManager.ROLE_HOME) &&
+            !roles.isRoleHeld(RoleManager.ROLE_HOME)
+        ) {
+            return roles.createRequestRoleIntent(RoleManager.ROLE_HOME)
+        }
+    }
+    return Intent(Settings.ACTION_HOME_SETTINGS)
+}
+
+private fun abrirAjustesSeguridad(context: Context) {
+    try {
+        context.startActivity(
+            Intent(Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    } catch (e: Exception) {
+        // Si no se puede abrir, no hace nada
     }
 }
 
